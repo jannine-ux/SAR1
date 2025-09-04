@@ -2558,5 +2558,273 @@
             };
             div_cod_dep.appendChild(reset_cod_dep);
         </script>
+    <!-- ===== Herramientas SAR: Coordenadas + Cargar GeoJSON/KML/GPX + Popup con nombres ===== -->
+<link rel="preconnect" href="https://unpkg.com">
+<script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script>
+<script src="https://unpkg.com/@tmcw/togeojson@5.8.1/dist/togeojson.umd.js"></script>
+
+<style>
+  .sar-panel{
+    position:absolute; top:10px; left:10px; z-index:9999; width:260px;
+    background:#fff; padding:10px; border-radius:12px; box-shadow:0 4px 14px rgba(0,0,0,.14);
+    font-family:system-ui, sans-serif; font-size:14px;
+  }
+  .sar-panel input[type=number], .sar-panel input[type=file]{ width:100%; margin:6px 0; }
+  .sar-panel button{ width:100%; margin-top:6px; }
+  .sar-note{ font-size:12px; color:#666; margin-top:6px; }
+  .sar-list{ max-height:180px; overflow:auto; border:1px solid #eee; border-radius:8px; padding:6px; margin-top:6px; }
+  .sar-item{ display:flex; align-items:center; gap:8px; margin:4px 0; }
+  .sar-item input{ accent-color:#2f7dcd; }
+</style>
+
+<div class="sar-panel">
+  <b>Herramientas SAR</b>
+  <div>Ir a coordenadas</div>
+  <input id="sar-lat" type="number" step="0.000001" placeholder="-16.50" value="-16.50">
+  <input id="sar-lon" type="number" step="0.000001" placeholder="-68.15" value="-68.15">
+  <button id="sar-go">Ir</button>
+
+  <div style="margin-top:10px;"><b>Cargar archivo(s)</b></div>
+  <input id="sar-file" type="file" multiple
+         accept=".geojson,.json,.kml,.gpx,application/json,application/vnd.google-earth.kml+xml,application/gpx+xml">
+  <button id="sar-clear">Quitar cargadas</button>
+  <div class="sar-note">Los archivos se cargan solo en tu navegador (no se guardan).</div>
+  <div id="sar-list" class="sar-list"></div>
+</div>
+
+<script>
+(function(){
+  // ===== 0) Detectar el objeto 'map' creado por qgis2web =====
+  let mapRef = null;
+  for (const k in window) {
+    const v = window[k];
+    if (v && typeof v.setView === 'function' && typeof v.addLayer === 'function' && v._loaded) { mapRef = v; break; }
+  }
+  if (!mapRef) { console.error("No se encontró el objeto Leaflet map."); return; }
+
+  // ===== 1) CONFIG: define tus capas y el campo 'nombre' =====
+  // Cambia los nombres 'layer_*' por los que aparecen en TU index.html (variables que creó qgis2web).
+  // Define el tipo geométrico y los posibles nombres de campo donde está el "nombre" a mostrar.
+  // ===== 1) CONFIG: capas y campo "nombre" (ajustado a tus variables reales) =====
+const SEARCHABLE_LAYERS = [
+  {
+    label: "Centros de salud",
+    layer: window.layer_CENTROSDESALUDJURISDICCION_3, // ✔ existe
+    type:  "point",
+    nameFields: ["NOMBRE_EST","nombre","Nombre","NOMBRE","name","NAME"]
+  },
+  {
+    label: "Comunidades",
+    layer: window.layer_COMUNIDADESJURISDICCION_5, // ✔ existe
+    type:  "point",
+    nameFields: ["nomcomunid","nombre","NOMBRE","name"]
+  },
+  {
+    label: "Municipios",
+    layer: window.layer_MUNICIPIOSJURISDICCION_10, // ✔ existe
+    type:  "polygon",
+    nameFields: ["MUNICIPIO","nom_mun","nombre","NOMBRE","name"]
+  },
+  // Puedes dejar UNA o DOS entradas de vías (fundamental + secundaria):
+  {
+    label: "Red vial fundamental",
+    layer: window.layer_REDVIALFUNDAMENTALJURISDICCION_13, // ✔ existe
+    type:  "line",
+    nameFields: ["nombre","NOMBRE","name","clase","tipo","TIPO"]
+  },
+  {
+    label: "Vías secundarias",
+    layer: window.layer_VIASSECUNDARIASJURISDICCION_12, // ✔ existe
+    type:  "line",
+    nameFields: ["nombre","NOMBRE","name","clase","tipo","TIPO"]
+  },
+  {
+    label: "Curvas de nivel (cota aprox.)",
+    layer: window.layer_CURVASDENIVEL100MTS_2, // ✔ existe
+    type:  "line",
+    nameFields: ["ELEV","elev","cota","COTA"]
+  }
+];
+
+  // Distancias de búsqueda (en metros) para considerar "cercano"
+  const THRESHOLDS = { point: 80, line: 120, polygonBuffer: 0 }; // polígono: 0 = estrictamente dentro
+
+  // ===== 2) Utilidades =====
+  function toFeatureArray(leafletGeoJsonLayer){
+    const feats = [];
+    if (!leafletGeoJsonLayer || !leafletGeoJsonLayer.eachLayer) return feats;
+    leafletGeoJsonLayer.eachLayer(l => { try { feats.push(l.toGeoJSON()); } catch(e){} });
+    return feats;
+  }
+  function getNameFromProps(props, candidates){
+    for (const k of candidates) if (props && props[k] != null && props[k] !== "") return String(props[k]);
+    return null;
+  }
+  function metersToDegrees(m){ // aproximado para umbrales pequeños
+    return m / 111320;
+  }
+
+  // ===== 3) Buscar coincidencias alrededor de un punto =====
+  function queryLayersAt(lat, lon){
+    const pt = turf.point([lon, lat]);
+    const results = [];
+
+    for (const cfg of SEARCHABLE_LAYERS){
+      const feats = toFeatureArray(cfg.layer);
+      let best = null;
+
+      if (cfg.type === "point"){
+        const maxDeg = metersToDegrees(THRESHOLDS.point);
+        for (const f of feats){
+          if (!f.geometry) continue;
+          const p = f.geometry.coordinates;
+          const d = turf.distance(pt, turf.point(p), {units:'meters'});
+          if (d <= THRESHOLDS.point){
+            const nm = getNameFromProps(f.properties, cfg.nameFields) || "(sin nombre)";
+            best = best ? (d < best.dist ? {name:nm, dist:d, props:f.properties} : best) : {name:nm, dist:d, props:f.properties};
+          }
+        }
+        if (best) results.push({ label: cfg.label, value: best.name, extra: `~${Math.round(best.dist)} m` });
+      }
+
+      if (cfg.type === "polygon"){
+        // contiene estrictamente; si quieres "cerca de borde", usa buffer:
+        const polyHits = [];
+        for (const f of feats){
+          if (!f.geometry) continue;
+          const inside = turf.booleanPointInPolygon(pt, f);
+          if (inside){
+            const nm = getNameFromProps(f.properties, cfg.nameFields) || "(sin nombre)";
+            polyHits.push(nm);
+          }
+        }
+        if (polyHits.length) results.push({ label: cfg.label, value: polyHits[0], extra: polyHits.length>1?`(+${polyHits.length-1})`:null });
+      }
+
+      if (cfg.type === "line"){
+        let minD = Infinity, name = null;
+        for (const f of feats){
+          if (!f.geometry) continue;
+          const snap = turf.nearestPointOnLine(f, pt, {units:'meters'});
+          const d = snap && typeof snap.properties.dist === 'number' ? snap.properties.dist : turf.distance(pt, snap, {units:'meters'});
+          if (d < minD){
+            minD = d;
+            name = getNameFromProps(f.properties, cfg.nameFields) || "(sin nombre)";
+          }
+        }
+        if (minD !== Infinity && minD <= THRESHOLDS.line){
+          results.push({ label: cfg.label, value: name, extra: `~${Math.round(minD)} m` });
+        }
+      }
+    }
+    return results;
+  }
+
+  // ===== 4) UI: Coordenadas + eventos de clic =====
+  const latI = document.getElementById('sar-lat');
+  const lonI = document.getElementById('sar-lon');
+  const goBtn= document.getElementById('sar-go');
+  let mark;
+
+  async function goTo(lat, lon){
+    if (isNaN(lat) || isNaN(lon)) return;
+    if (mark) mark.remove();
+    mark = L.marker([lat,lon]).addTo(mapRef);
+    mapRef.setView([lat,lon], 14);
+
+    const hits = queryLayersAt(lat, lon);
+    const lines = hits.map(h => `<div>${h.label}: <b>${h.value}</b> ${h.extra?`<span style="color:#666">(${h.extra})</span>`:''}</div>`).join('') || '<div style="color:#666">Sin coincidencias cercanas</div>';
+
+    const html = `
+      <b>Punto seleccionado</b><br>
+      Lat: ${lat.toFixed(6)} | Lon: ${lon.toFixed(6)}<br>
+      ${lines}
+    `;
+    mark.bindPopup(html).openPopup();
+  }
+
+  goBtn.addEventListener('click', () => goTo(parseFloat(latI.value), parseFloat(lonI.value)));
+
+  mapRef.on('click', (e) => {
+    latI.value = e.latlng.lat.toFixed(6);
+    lonI.value = e.latlng.lng.toFixed(6);
+    goTo(e.latlng.lat, e.latlng.lng);
+  });
+
+  // ===== 5) Carga temporal de archivos (GeoJSON/KML/GPX) =====
+  const inFile = document.getElementById('sar-file');
+  const btnClr = document.getElementById('sar-clear');
+  const listEl = document.getElementById('sar-list');
+  const userGroup = L.featureGroup().addTo(mapRef);
+  const registry = new Map(); // filename -> { layer, checkbox }
+
+  btnClr.addEventListener('click', () => {
+    userGroup.clearLayers();
+    registry.clear();
+    listEl.innerHTML = '';
+  });
+
+  inFile.addEventListener('change', async (ev) => {
+    const files = Array.from(ev.target.files || []);
+    for (const f of files){
+      try{
+        const layer = await fileToLayer(f);
+        if (!layer) continue;
+        userGroup.addLayer(layer);
+        try { mapRef.fitBounds(layer.getBounds(), {padding:[20,20]}); } catch(e){}
+        addListItem(f.name, layer);
+      }catch(err){
+        console.error("Error cargando", f.name, err);
+        alert(`No se pudo cargar ${f.name}: ${err.message || err}`);
+      }
+    }
+    ev.target.value = '';
+  });
+
+  async function fileToLayer(file){
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const text = await file.text();
+    let geojson;
+    if (ext === 'geojson' || ext === 'json') {
+      geojson = JSON.parse(text);
+    } else if (ext === 'kml' || ext === 'gpx') {
+      const xml = new DOMParser().parseFromString(text, 'text/xml');
+      geojson = (ext === 'kml') ? toGeoJSON.kml(xml) : toGeoJSON.gpx(xml);
+    } else {
+      throw new Error('Formato no soportado');
+    }
+    const styleFn = (f) => {
+      const g = f.geometry ? f.geometry.type : '';
+      if (/LineString/.test(g))   return { color:'#d97706', weight:3 };
+      if (/Polygon/.test(g))      return { color:'#065f46', weight:1, fillOpacity:.2 };
+      return { color:'#1d4ed8', radius:6 };
+    };
+    const onEach = (f, layer) => {
+      const props = f.properties || {};
+      const rows = Object.keys(props).slice(0,15).map(k => `<tr><td>${k}</td><td>${props[k]}</td></tr>`).join('');
+      layer.bindPopup(`<b>${file.name}</b><br><table style="font-size:12px">${rows}</table>`);
+    };
+    return L.geoJSON(geojson, {
+      pointToLayer: (f, latlng) => L.circleMarker(latlng, styleFn(f)),
+      style: styleFn,
+      onEachFeature: onEach
+    });
+  }
+
+  function addListItem(filename, layer){
+    const item = document.createElement('div');
+    item.className = 'sar-item';
+    const cb = document.createElement('input'); cb.type='checkbox'; cb.checked=true;
+    const label = document.createElement('span'); label.textContent = filename;
+    cb.addEventListener('change', () => {
+      if (cb.checked) userGroup.addLayer(layer); else userGroup.removeLayer(layer);
+    });
+    item.appendChild(cb); item.appendChild(label); listEl.appendChild(item);
+    registry.set(filename, { layer, checkbox: cb });
+  }
+})();
+</script>
+<!-- ===== Fin herramientas SAR ===== -->
+
     </body>
 </html>
